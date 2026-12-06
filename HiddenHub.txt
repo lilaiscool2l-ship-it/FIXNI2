@@ -1037,11 +1037,18 @@ end
 -- ===== Save instance / decompiler (needs executor functions) =====
 -- Uses saveinstance, decompile, writefile and makefolder, which only exist in
 -- executor environments. In normal Studio / Roblox they are missing and the
--- buttons just report "Unsupported". Files go to the executor's workspace folder.
+-- buttons just report that. Files go to the executor's workspace folder.
 local EXPORT_ROOT = "HiddenHub"
-local DECOMPILE_TIMEOUT = 15 -- seconds per script
+local DECOMPILE_TIMEOUT = 10 -- seconds per script before it is skipped
+-- Optional fallback for executors with a missing / broken saveinstance. It
+-- downloads and runs code from this URL, so only enable it if you trust it.
+local ONLINE_SAVE_URL = "https://raw.githubusercontent.com/luau/SynSaveInstance/main/saveinstance.luau"
+
 local statusLabel
 local exporting, exportAbort = false, false
+local decompileWorkers = 8
+local saveScripts = true
+local useOnlineSave = false
 
 local function setStatus(text)
 	if statusLabel and statusLabel.Parent then
@@ -1052,7 +1059,11 @@ end
 local function envFn(name)
 	local ok, v = pcall(function()
 		local env = (getgenv and getgenv()) or getfenv()
-		return env[name]
+		local f = env[name]
+		if type(f) ~= "function" and type(env.syn) == "table" then
+			f = env.syn[name]
+		end
+		return f
 	end)
 	if ok and type(v) == "function" then return v end
 end
@@ -1063,43 +1074,65 @@ local function safeName(s)
 	return s:sub(1, 60)
 end
 
+local cachedPlace
 local function placeName()
-	local name
-	pcall(function()
-		name = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name
-	end)
-	return safeName(name or ("Place_" .. game.PlaceId))
+	if not cachedPlace then
+		local n = game.Name
+		if not n or n == "" or n == "Game" then n = "Place" end
+		cachedPlace = safeName(n) .. "_" .. game.PlaceId
+	end
+	return cachedPlace
 end
 
+local madeFolders = {} -- cache so isfolder / makefolder aren't called again and again
 local function ensureFolder(path, isfolderFn, makefolderFn)
+	if madeFolders[path] then return end
 	local built = ""
 	for seg in string.gmatch(path, "[^/]+") do
 		built = (built == "") and seg or (built .. "/" .. seg)
-		if isfolderFn then
-			if not isfolderFn(built) then makefolderFn(built) end
-		else
-			pcall(makefolderFn, built)
+		if not madeFolders[built] then
+			if isfolderFn then
+				if not isfolderFn(built) then makefolderFn(built) end
+			else
+				pcall(makefolderFn, built)
+			end
+			madeFolders[built] = true
 		end
 	end
 end
 
--- decompile can hang on some scripts, so run it in its own thread with a timeout
+-- Decompile in its own thread and wait for it with an event, not by polling.
+-- Returns (source, wasGood).
 local function decompileWithTimeout(decompiler, scr)
-	local result, done
+	local thread = coroutine.running()
+	local finished, waiting = false, false
+	local result, good
+
+	local function finish(r, g)
+		if finished then return end
+		finished, result, good = true, r, g
+		if waiting then task.spawn(thread) end
+	end
+
 	task.spawn(function()
 		local ok, r = pcall(decompiler, scr)
-		result = ok and r or ("-- decompile failed: " .. tostring(r))
-		done = true
+		if not ok then
+			finish("-- decompile failed: " .. tostring(r), false)
+		elseif type(r) ~= "string" or r == "" then
+			finish("-- empty result (no bytecode / protected script)", false)
+		else
+			finish(r, true)
+		end
 	end)
-	local waited = 0
-	while not done and waited < DECOMPILE_TIMEOUT do
-		waited += task.wait(0.1)
+
+	if not finished then
+		task.delay(DECOMPILE_TIMEOUT, function()
+			finish("-- decompile timed out", false)
+		end)
+		waiting = true
+		coroutine.yield()
 	end
-	if not done then return "-- decompile timed out" end
-	if type(result) ~= "string" or result == "" then
-		return "-- empty result (no bytecode / protected script)"
-	end
-	return result
+	return result, good
 end
 
 local function collectScripts()
@@ -1108,17 +1141,23 @@ local function collectScripts()
 
 	local function consider(inst)
 		if seen[inst] then return end
-		local okClass = inst:IsA("LocalScript") or inst:IsA("ModuleScript")
-			or (inst:IsA("Script") and inst.RunContext == Enum.RunContext.Client)
-		if not okClass then return end
-		if inst:IsDescendantOf(coreGui) then return end -- skip Roblox's own scripts
-		seen[inst] = true
-		table.insert(list, inst)
+		local cn = inst.ClassName
+		if cn == "LocalScript" or cn == "ModuleScript"
+			or (cn == "Script" and inst.RunContext == Enum.RunContext.Client) then
+			if not inst:IsDescendantOf(coreGui) then -- skip Roblox's own scripts
+				seen[inst] = true
+				list[#list + 1] = inst
+			end
+		end
 	end
 
+	local count = 0
 	for _, inst in ipairs(game:GetDescendants()) do
-		pcall(consider, inst)
+		consider(inst)
+		count += 1
+		if count % 20000 == 0 then task.wait() end
 	end
+
 	local getscriptsFn = envFn("getscripts") -- also picks up scripts parented to nil
 	if getscriptsFn then
 		local ok, extra = pcall(getscriptsFn)
@@ -1143,19 +1182,22 @@ local function decompileAll()
 	local isFolder = envFn("isfolder")
 
 	exporting, exportAbort = true, false
-	task.spawn(function()
+
+	local function run()
+		setStatus("Collecting scripts...")
 		local scripts = collectScripts()
+		local total = #scripts
+		if total == 0 then
+			setStatus("No scripts found.")
+			return
+		end
+
 		local baseDir = EXPORT_ROOT .. "/Decompiled/" .. placeName() .. "_" .. os.date("%Y%m%d_%H%M%S")
-		local used = {}
-		local saved, failed = 0, 0
+		ensureFolder(baseDir, isFolder, makeFolder)
 
-		pcall(ensureFolder, baseDir, isFolder, makeFolder)
-
+		-- work out every output path first so the workers only decompile + write
+		local jobs, used = {}, {}
 		for i, scr in ipairs(scripts) do
-			if exportAbort then break end
-			setStatus(("Decompiling %d / %d: %s"):format(i, #scripts, scr.Name))
-
-			-- build a folder path from the script's ancestors
 			local parts, cur, reachedGame = {}, scr, false
 			while cur do
 				if cur == game then
@@ -1176,51 +1218,138 @@ local function decompileAll()
 			local fileName = table.remove(parts) .. ".lua"
 			local folder = baseDir
 			if #parts > 0 then folder = folder .. "/" .. table.concat(parts, "/") end
-
-			local source = decompileWithTimeout(decompiler, scr)
-			local header = ("-- %s (%s)\n\n"):format(scr:GetFullName(), scr.ClassName)
-
-			local ok = pcall(function()
-				ensureFolder(folder, isFolder, makeFolder)
-				writer(folder .. "/" .. fileName, header .. source)
-			end)
-			if ok then saved += 1 else failed += 1 end
-
-			if i % 5 == 0 then task.wait() end
+			jobs[i] = { scr = scr, folder = folder, file = fileName }
 		end
 
-		exporting = false
+		local nextIndex, doneCount, active = 0, 0, 0
+		local saved, bad, writeFailed = 0, 0, 0
+
+		local function worker()
+			local sliceStart = os.clock()
+			while not exportAbort do
+				nextIndex += 1
+				local job = jobs[nextIndex]
+				if not job then break end
+
+				local source, good = decompileWithTimeout(decompiler, job.scr)
+				local okName, full = pcall(function() return job.scr:GetFullName() end)
+				local header = ("-- %s (%s)\n\n"):format(okName and full or job.file, job.scr.ClassName)
+
+				local ok = pcall(function()
+					ensureFolder(job.folder, isFolder, makeFolder)
+					writer(job.folder .. "/" .. job.file, header .. source)
+				end)
+				if ok then saved += 1 else writeFailed += 1 end
+				if not good then bad += 1 end
+				doneCount += 1
+
+				-- time-slice so the game doesn't freeze if decompile never yields
+				if os.clock() - sliceStart > 0.01 then
+					task.wait()
+					sliceStart = os.clock()
+				end
+			end
+			active -= 1
+		end
+
+		for _ = 1, math.min(decompileWorkers, total) do
+			active += 1
+			task.spawn(worker)
+		end
+
+		while active > 0 do
+			setStatus(("Decompiling %d / %d  (%d empty/timeout)"):format(doneCount, total, bad))
+			task.wait(0.25)
+		end
+
 		if exportAbort then
-			setStatus("Stopped. " .. saved .. " saved.")
+			setStatus(("Stopped. %d of %d saved."):format(saved, total))
 		else
-			setStatus(("Done: %d saved, %d failed -> workspace/%s"):format(saved, failed, baseDir))
+			setStatus(("Done: %d saved, %d empty/timeout, %d write errors -> workspace/%s"):format(
+				saved, bad, writeFailed, baseDir))
+		end
+	end
+
+	task.spawn(function()
+		local ok, err = pcall(run)
+		exporting = false
+		if not ok then
+			setStatus("Export error: " .. tostring(err):sub(1, 90))
 		end
 	end)
 end
 
 local function runSaveInstance()
 	if exporting then return end
-	local save = envFn("saveinstance")
-	if not save then
-		setStatus("Unsupported: your executor has no saveinstance.")
+	local native = envFn("saveinstance")
+	if not native and not useOnlineSave then
+		setStatus("No saveinstance found. Try 'Use Online SaveInstance'.")
 		return
 	end
 
 	exporting, exportAbort = true, false
 	task.spawn(function()
-		setStatus("Saving place... this can take a while.")
 		local fileName = placeName() .. "_" .. os.date("%Y%m%d_%H%M%S")
+		-- unknown option names are ignored by most implementations
+		local options = {
+			FileName = fileName,
+			noscripts = not saveScripts,
+			Decompile = saveScripts,
+		}
 
-		local ok, err = pcall(save, { FileName = fileName })
-		if not ok then
-			ok, err = pcall(save) -- older executors take no options
+		local ran, lastErr = false, "unknown error"
+		local function attempt(fn, opts)
+			setStatus("Saving place... this can take a few minutes.")
+			local ok, err = pcall(fn, opts)
+			if ok then
+				ran = true
+			else
+				lastErr = tostring(err)
+			end
+			return ok
+		end
+
+		if useOnlineSave then
+			setStatus("Downloading SaveInstance...")
+			local ok, lib = pcall(function()
+				local src = game:HttpGet(ONLINE_SAVE_URL, true)
+				return loadstring(src, "saveinstance")()
+			end)
+			if ok and type(lib) == "function" then
+				attempt(lib, options)
+			else
+				lastErr = "online load failed: " .. tostring(lib)
+			end
+		end
+
+		if not ran and native then
+			if not attempt(native, options) then
+				if not attempt(native, { FileName = fileName }) then
+					attempt(native) -- older executors take no options
+				end
+			end
 		end
 
 		exporting = false
-		if ok then
-			setStatus("Saved. Check your executor's workspace folder for " .. fileName)
+		if ran then
+			local found
+			local isFile = envFn("isfile")
+			if isFile then
+				for _, ext in ipairs({ ".rbxl", ".rbxlx" }) do
+					local ok, exists = pcall(isFile, fileName .. ext)
+					if ok and exists then
+						found = fileName .. ext
+						break
+					end
+				end
+			end
+			if found then
+				setStatus("Saved: workspace/" .. found)
+			else
+				setStatus("Finished with no error. Check your workspace folder for " .. fileName)
+			end
 		else
-			setStatus("Save failed: " .. tostring(err))
+			setStatus("Save failed: " .. lastErr:sub(1, 90))
 		end
 	end)
 end
@@ -1351,8 +1480,18 @@ addButton(miscPage, "Reset Character", function()
 end)
 
 addSection(miscPage, "Export")
+addToggle(miscPage, "Include Scripts in Save", saveScripts, function(v) saveScripts = v end)
+addToggle(miscPage, "Use Online SaveInstance", useOnlineSave, function(v) useOnlineSave = v end)
+addInfo(miscPage, "Online mode downloads code from the URL in the script.")
 addButton(miscPage, "Save Instance (.rbxl)", runSaveInstance)
+addSlider(miscPage, "Decompile Threads", 1, 16, decompileWorkers, function(v) decompileWorkers = v end)
 addButton(miscPage, "Decompile Scripts to Files", decompileAll)
+addButton(miscPage, "Stop Export", function()
+	if exporting then
+		exportAbort = true
+		setStatus("Stopping...")
+	end
+end)
 statusLabel = addInfo(miscPage, "Needs an executor with saveinstance / decompile / writefile.")
 statusLabel.Size = UDim2.new(1, 0, 0, 34) -- room for two lines of status text
 
