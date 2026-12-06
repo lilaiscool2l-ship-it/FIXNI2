@@ -866,6 +866,8 @@ local neck, neckOrigC0, trackChar
 local bodyLocked = false
 local smoothYaw, smoothPitch = 0, 0
 local MAX_YAW, MAX_PITCH = math.rad(75), math.rad(55)
+local trackPlayerOn = false -- track another player's rig instead of the cursor
+local targetPlayer = nil -- nil = nearest player
 
 local function getCursorWorldPoint()
 	local m = UserInputService:GetMouseLocation()
@@ -875,6 +877,42 @@ local function getCursorWorldPoint()
 	params.FilterDescendantsInstances = { player.Character }
 	local res = workspace:Raycast(ray.Origin, ray.Direction * 500, params)
 	return res and res.Position or (ray.Origin + ray.Direction * 500)
+end
+
+local function getNearestPlayerChar(hrp)
+	local best, bestDist
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then
+			local c = plr.Character
+			local r = c and c:FindFirstChild("HumanoidRootPart")
+			local h = c and c:FindFirstChildOfClass("Humanoid")
+			if r and h and h.Health > 0 then
+				local d = (r.Position - hrp.Position).Magnitude
+				if not bestDist or d < bestDist then
+					best, bestDist = c, d
+				end
+			end
+		end
+	end
+	return best
+end
+
+-- point to look at: the chosen (or nearest) player's head, else the cursor
+local function getTrackPoint(hrp)
+	if trackPlayerOn then
+		local c
+		if targetPlayer and targetPlayer.Parent then
+			c = targetPlayer.Character
+		end
+		if not c or not c:FindFirstChild("HumanoidRootPart") then
+			c = getNearestPlayerChar(hrp)
+		end
+		if c then
+			local part = c:FindFirstChild("Head") or c:FindFirstChild("HumanoidRootPart")
+			if part then return part.Position end
+		end
+	end
+	return getCursorWorldPoint()
 end
 
 local function restoreNeck()
@@ -909,11 +947,11 @@ local function trackStep(dt)
 		end
 	end
 
-	local point = getCursorWorldPoint()
+	local point = getTrackPoint(hrp)
 	local alpha = math.clamp(dt * 14, 0, 1)
 
 	-- body faces the cursor (skipped while flying, flight already controls rotation)
-	if trackBody and not flying then
+	if (trackBody or trackPlayerOn) and not flying then
 		local flat = Vector3.new(point.X - hrp.Position.X, 0, point.Z - hrp.Position.Z)
 		if flat.Magnitude > 0.5 then
 			hum.AutoRotate = false
@@ -926,7 +964,7 @@ local function trackStep(dt)
 
 	-- head turns toward the cursor
 	if neck and neckOrigC0 and neck.Part0 then
-		if trackHead then
+		if trackHead or trackPlayerOn then
 			local v = neck.Part0.CFrame:PointToObjectSpace(point) - neckOrigC0.Position
 			local yaw = math.clamp(math.atan2(-v.X, -v.Z), -MAX_YAW, MAX_YAW)
 			local pitch = math.clamp(
@@ -949,7 +987,7 @@ local function trackStep(dt)
 end
 
 local function refreshTracking()
-	if trackHead or trackBody then
+	if trackHead or trackBody or trackPlayerOn then
 		if not trackConn then
 			trackConn = RunService.RenderStepped:Connect(trackStep)
 		end
@@ -973,6 +1011,27 @@ end
 local function setBodyTrack(v)
 	trackBody = v
 	refreshTracking()
+end
+
+local function setPlayerTrack(v)
+	trackPlayerOn = v
+	refreshTracking()
+end
+
+-- cycles: Nearest -> each other player (by name) -> Nearest ...
+local function cycleTarget()
+	local list = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= player then table.insert(list, plr) end
+	end
+	table.sort(list, function(a, b) return a.Name < b.Name end)
+
+	local idx = 0
+	for i, plr in ipairs(list) do
+		if plr == targetPlayer then idx = i end
+	end
+	targetPlayer = list[idx + 1] -- past the end = nil = nearest
+	return targetPlayer and targetPlayer.Name or "Nearest"
 end
 
 -- ===== Home page =====
@@ -1072,6 +1131,14 @@ addSlider(visualsPage, "Track Strength", 10, 100, trackStrength, function(v)
 end)
 addInfo(visualsPage, "Head turns toward your mouse like a rig's neck.")
 
+addSection(visualsPage, "Player Tracking")
+addToggle(visualsPage, "Track Another Player", false, setPlayerTrack)
+local targetBtn
+targetBtn = addButton(visualsPage, "Target: Nearest", function()
+	targetBtn.Text = "Target: " .. cycleTarget()
+end)
+addInfo(visualsPage, "Your head and body face the target's head.")
+
 -- ===== Keybinds page =====
 addSection(keybindPage, "Keybinds")
 addInfo(keybindPage, "Click a key, then press the new one.")
@@ -1105,6 +1172,7 @@ local function terminateHub()
 	setHighlightEnabled(false)
 	setHeadTrack(false)
 	setBodyTrack(false)
+	setPlayerTrack(false)
 	upHeld, downHeld = false, false
 	listening, cancelListening, activeDrag = nil, nil, nil
 
