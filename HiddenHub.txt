@@ -858,6 +858,123 @@ local function setHighlightEnabled(v)
 	end
 end
 
+-- ===== Cursor tracking (head / body look at the mouse) =====
+local trackHead, trackBody = false, false
+local trackStrength = 100 -- percent
+local trackConn
+local neck, neckOrigC0, trackChar
+local bodyLocked = false
+local smoothYaw, smoothPitch = 0, 0
+local MAX_YAW, MAX_PITCH = math.rad(75), math.rad(55)
+
+local function getCursorWorldPoint()
+	local m = UserInputService:GetMouseLocation()
+	local ray = camera:ViewportPointToRay(m.X, m.Y)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { player.Character }
+	local res = workspace:Raycast(ray.Origin, ray.Direction * 500, params)
+	return res and res.Position or (ray.Origin + ray.Direction * 500)
+end
+
+local function restoreNeck()
+	if neck and neck.Parent and neckOrigC0 then
+		neck.C0 = neckOrigC0
+	end
+	neck, neckOrigC0 = nil, nil
+	smoothYaw, smoothPitch = 0, 0
+end
+
+local function releaseBody(hum)
+	if bodyLocked and hum then hum.AutoRotate = true end
+	bodyLocked = false
+end
+
+local function trackStep(dt)
+	local hrp, hum = getParts()
+	local char = player.Character
+	if not hrp then
+		restoreNeck()
+		return
+	end
+
+	-- new character: reset cached neck
+	if trackChar ~= char then
+		restoreNeck()
+		bodyLocked = false
+		trackChar = char
+		local n = char:FindFirstChild("Neck", true)
+		if n and n:IsA("Motor6D") then
+			neck, neckOrigC0 = n, n.C0
+		end
+	end
+
+	local point = getCursorWorldPoint()
+	local alpha = math.clamp(dt * 14, 0, 1)
+
+	-- body faces the cursor (skipped while flying, flight already controls rotation)
+	if trackBody and not flying then
+		local flat = Vector3.new(point.X - hrp.Position.X, 0, point.Z - hrp.Position.Z)
+		if flat.Magnitude > 0.5 then
+			hum.AutoRotate = false
+			bodyLocked = true
+			hrp.CFrame = hrp.CFrame:Lerp(CFrame.lookAt(hrp.Position, hrp.Position + flat), alpha)
+		end
+	else
+		releaseBody(hum)
+	end
+
+	-- head turns toward the cursor
+	if neck and neckOrigC0 and neck.Part0 then
+		if trackHead then
+			local v = neck.Part0.CFrame:PointToObjectSpace(point) - neckOrigC0.Position
+			local yaw = math.clamp(math.atan2(-v.X, -v.Z), -MAX_YAW, MAX_YAW)
+			local pitch = math.clamp(
+				math.atan2(v.Y, Vector2.new(v.X, v.Z).Magnitude), -MAX_PITCH, MAX_PITCH
+			)
+			local k = trackStrength / 100
+			smoothYaw += (yaw * k - smoothYaw) * alpha
+			smoothPitch += (pitch * k - smoothPitch) * alpha
+
+			local pos = neckOrigC0.Position
+			local rotOnly = neckOrigC0 - pos -- keeps R6 neck orientation intact
+			neck.C0 = CFrame.new(pos)
+				* CFrame.Angles(0, smoothYaw, 0)
+				* CFrame.Angles(smoothPitch, 0, 0)
+				* rotOnly
+		else
+			neck.C0 = neckOrigC0
+		end
+	end
+end
+
+local function refreshTracking()
+	if trackHead or trackBody then
+		if not trackConn then
+			trackConn = RunService.RenderStepped:Connect(trackStep)
+		end
+	else
+		if trackConn then
+			trackConn:Disconnect()
+			trackConn = nil
+		end
+		local _, hum = getParts()
+		releaseBody(hum)
+		restoreNeck()
+		trackChar = nil
+	end
+end
+
+local function setHeadTrack(v)
+	trackHead = v
+	refreshTracking()
+end
+
+local function setBodyTrack(v)
+	trackBody = v
+	refreshTracking()
+end
+
 -- ===== Home page =====
 addSection(homePage, "Welcome")
 addInfo(homePage, "Hidden Hub v" .. VERSION)
@@ -947,6 +1064,14 @@ local highlightToggle = addToggle(visualsPage, "Highlight Players", false, setHi
 addInfo(visualsPage, "Outlines other players, visible through walls.")
 addInfo(visualsPage, "Roblox shows at most 31 highlights at once.")
 
+addSection(visualsPage, "Cursor Tracking")
+addToggle(visualsPage, "Head Follows Cursor", false, setHeadTrack)
+addToggle(visualsPage, "Body Faces Cursor", false, setBodyTrack)
+addSlider(visualsPage, "Track Strength", 10, 100, trackStrength, function(v)
+	trackStrength = v
+end)
+addInfo(visualsPage, "Head turns toward your mouse like a rig's neck.")
+
 -- ===== Keybinds page =====
 addSection(keybindPage, "Keybinds")
 addInfo(keybindPage, "Click a key, then press the new one.")
@@ -978,6 +1103,8 @@ local function terminateHub()
 	hookHumanoid(nil)
 	setGodEnabled(false)
 	setHighlightEnabled(false)
+	setHeadTrack(false)
+	setBodyTrack(false)
 	upHeld, downHeld = false, false
 	listening, cancelListening, activeDrag = nil, nil, nil
 
