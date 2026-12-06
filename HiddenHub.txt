@@ -1,0 +1,1033 @@
+--[[
+	Hidden Hub (LocalScript)
+	Place in: StarterPlayer > StarterPlayerScripts
+
+	Default keys (all changeable in the Keybinds tab):
+		RightCtrl : show / hide the hub
+		P         : toggle flight
+		U         : toggle unlock mouse
+	Flight movement: W A S D, Space (up), LeftShift (down)
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local VERSION = "1.0.0"
+local MIN_SPEED, MAX_SPEED = 10, 300
+
+-- ===== Settings / state =====
+local settings = {
+	speed = 60,
+	smooth = true,
+	faceCamera = true,
+}
+
+local binds = {
+	gui = Enum.KeyCode.RightControl,
+	fly = Enum.KeyCode.P,
+	mouse = Enum.KeyCode.U,
+}
+
+-- keys used by flight movement can't be assigned to a hub keybind
+local RESERVED = {
+	[Enum.KeyCode.W] = true,
+	[Enum.KeyCode.A] = true,
+	[Enum.KeyCode.S] = true,
+	[Enum.KeyCode.D] = true,
+	[Enum.KeyCode.Space] = true,
+	[Enum.KeyCode.LeftShift] = true,
+}
+
+local flying = false
+local renderConn
+local attachment, linearVelocity, alignOrientation
+local currentVelocity = Vector3.zero
+local upHeld, downHeld = false, false
+local mouseUnlocked = false
+
+local connections = {} -- global connections, disconnected on terminate
+local listening -- function(keyCode) while waiting for a new keybind
+local cancelListening -- restores the button that is waiting for a key
+local activeDrag -- function(input) while dragging the panel or a slider
+
+-- ===== Theme =====
+local C = {
+	bg = Color3.fromRGB(18, 18, 20),
+	side = Color3.fromRGB(18, 18, 20),
+	row = Color3.fromRGB(30, 30, 33),
+	rowHover = Color3.fromRGB(38, 38, 42),
+	accent = Color3.fromRGB(205, 25, 35),
+	text = Color3.fromRGB(240, 240, 242),
+	muted = Color3.fromRGB(140, 140, 148),
+	off = Color3.fromRGB(52, 52, 57),
+}
+
+-- ===== Helpers =====
+local function corner(parent, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 6)
+	c.Parent = parent
+	return c
+end
+
+local function newLabel(parent, text, size, color, font, align)
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextSize = size or 14
+	l.TextColor3 = color or C.text
+	l.Font = font or Enum.Font.GothamMedium
+	l.TextXAlignment = align or Enum.TextXAlignment.Left
+	l.Parent = parent
+	return l
+end
+
+local function isPointerDown(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function isPointerMove(input)
+	return input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function getParts()
+	local char = player.Character
+	if not char then return end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	if hrp and hum and hum.Health > 0 then
+		return hrp, hum
+	end
+end
+
+-- ===== ScreenGui + window =====
+local gui = Instance.new("ScreenGui")
+gui.Name = "HiddenHub"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 100
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(560, 360)
+main.Position = UDim2.new(0.5, -280, 0.5, -180)
+main.BackgroundColor3 = C.bg
+main.BorderSizePixel = 0
+main.Parent = gui
+corner(main, 8)
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(45, 45, 50)
+mainStroke.Thickness = 1
+mainStroke.Parent = main
+
+-- title bar
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 40)
+titleBar.BackgroundTransparency = 1
+titleBar.Parent = main
+
+local title = newLabel(titleBar, "Hidden Hub | Version: " .. VERSION, 15, C.text, Enum.Font.GothamBold)
+title.Size = UDim2.new(1, -60, 1, 0)
+title.Position = UDim2.fromOffset(14, 0)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(30, 30)
+closeBtn.Position = UDim2.new(1, -36, 0, 5)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Text = "X"
+closeBtn.TextColor3 = C.text
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 16
+closeBtn.Parent = titleBar
+
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, 0, 0, 1)
+divider.Position = UDim2.fromOffset(0, 40)
+divider.BackgroundColor3 = Color3.fromRGB(40, 40, 45)
+divider.BorderSizePixel = 0
+divider.Parent = main
+
+-- sidebar
+local sidebar = Instance.new("Frame")
+sidebar.Size = UDim2.new(0, 150, 1, -52)
+sidebar.Position = UDim2.fromOffset(10, 48)
+sidebar.BackgroundTransparency = 1
+sidebar.Parent = main
+
+local sideList = Instance.new("UIListLayout")
+sideList.Padding = UDim.new(0, 6)
+sideList.SortOrder = Enum.SortOrder.LayoutOrder
+sideList.Parent = sidebar
+
+-- content area
+local contentArea = Instance.new("Frame")
+contentArea.Size = UDim2.new(1, -176, 1, -52)
+contentArea.Position = UDim2.fromOffset(166, 48)
+contentArea.BackgroundTransparency = 1
+contentArea.ClipsDescendants = true
+contentArea.Parent = main
+
+-- ===== Tabs / pages =====
+local pages = {}
+local tabButtons = {}
+
+local function selectTab(name)
+	for n, page in pairs(pages) do
+		page.Visible = (n == name)
+	end
+	for n, btn in pairs(tabButtons) do
+		TweenService:Create(btn, TweenInfo.new(0.15), {
+			BackgroundColor3 = (n == name) and C.accent or C.row,
+		}):Play()
+	end
+end
+
+local function newTab(name, order)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 34)
+	btn.BackgroundColor3 = C.row
+	btn.Text = "|  " .. name
+	btn.TextColor3 = C.text
+	btn.Font = Enum.Font.GothamMedium
+	btn.TextSize = 14
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.AutoButtonColor = false
+	btn.LayoutOrder = order
+	btn.Parent = sidebar
+	corner(btn, 6)
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 12)
+	pad.Parent = btn
+	tabButtons[name] = btn
+
+	local page = Instance.new("ScrollingFrame")
+	page.Size = UDim2.fromScale(1, 1)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 3
+	page.ScrollBarImageColor3 = C.accent
+	page.CanvasSize = UDim2.new()
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.Visible = false
+	page.Parent = contentArea
+	page:SetAttribute("n", 0)
+
+	local list = Instance.new("UIListLayout")
+	list.Padding = UDim.new(0, 6)
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Parent = page
+
+	local pad2 = Instance.new("UIPadding")
+	pad2.PaddingRight = UDim.new(0, 8)
+	pad2.PaddingBottom = UDim.new(0, 8)
+	pad2.Parent = page
+
+	pages[name] = page
+	btn.MouseButton1Click:Connect(function()
+		selectTab(name)
+	end)
+	return page
+end
+
+local function nextOrder(page)
+	local n = page:GetAttribute("n") + 1
+	page:SetAttribute("n", n)
+	return n
+end
+
+-- ===== UI components =====
+local function addSection(page, text)
+	local l = newLabel(page, text, 18, C.text, Enum.Font.GothamBold)
+	l.Size = UDim2.new(1, 0, 0, 28)
+	l.LayoutOrder = nextOrder(page)
+	return l
+end
+
+local function addInfo(page, text)
+	local l = newLabel(page, text, 13, C.muted, Enum.Font.Gotham)
+	l.Size = UDim2.new(1, 0, 0, 18)
+	l.TextWrapped = true
+	l.LayoutOrder = nextOrder(page)
+	return l
+end
+
+local function makeRow(page, text)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, 0, 0, 36)
+	row.BackgroundColor3 = C.row
+	row.BorderSizePixel = 0
+	row.LayoutOrder = nextOrder(page)
+	row.Parent = page
+	corner(row, 6)
+
+	local l = newLabel(row, text, 14, C.text)
+	l.Size = UDim2.new(0.5, 0, 1, 0)
+	l.Position = UDim2.fromOffset(12, 0)
+	return row
+end
+
+local function addToggle(page, text, initial, callback)
+	local row = makeRow(page, text)
+
+	local sw = Instance.new("TextButton")
+	sw.Size = UDim2.fromOffset(40, 20)
+	sw.AnchorPoint = Vector2.new(1, 0.5)
+	sw.Position = UDim2.new(1, -12, 0.5, 0)
+	sw.Text = ""
+	sw.AutoButtonColor = false
+	sw.BackgroundColor3 = C.off
+	sw.Parent = row
+	corner(sw, 10)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(14, 14)
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.Position = UDim2.new(0, 3, 0.5, 0)
+	knob.BackgroundColor3 = C.text
+	knob.BorderSizePixel = 0
+	knob.Parent = sw
+	corner(knob, 7)
+
+	local state = initial
+	local obj = {}
+
+	local function render()
+		local info = TweenInfo.new(0.15)
+		TweenService:Create(sw, info, { BackgroundColor3 = state and C.accent or C.off }):Play()
+		TweenService:Create(knob, info, {
+			Position = state and UDim2.new(1, -17, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
+		}):Play()
+	end
+
+	function obj.set(v, silent)
+		state = v
+		render()
+		if not silent and callback then callback(v) end
+	end
+	function obj.get() return state end
+
+	sw.MouseButton1Click:Connect(function()
+		obj.set(not state)
+	end)
+	render()
+	return obj
+end
+
+local function addSlider(page, text, min, max, initial, callback)
+	local row = makeRow(page, text)
+
+	local valueLabel = newLabel(row, tostring(initial), 14, C.text, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+	valueLabel.AnchorPoint = Vector2.new(1, 0.5)
+	valueLabel.Size = UDim2.fromOffset(40, 20)
+	valueLabel.Position = UDim2.new(1, -176, 0.5, 0)
+
+	local track = Instance.new("Frame")
+	track.Size = UDim2.fromOffset(150, 6)
+	track.AnchorPoint = Vector2.new(1, 0.5)
+	track.Position = UDim2.new(1, -14, 0.5, 0)
+	track.BackgroundColor3 = C.off
+	track.BorderSizePixel = 0
+	track.Parent = row
+	corner(track, 3)
+
+	local fill = Instance.new("Frame")
+	fill.BackgroundColor3 = C.accent
+	fill.BorderSizePixel = 0
+	fill.Parent = track
+	corner(fill, 3)
+
+	local knob = Instance.new("Frame")
+	knob.Size = UDim2.fromOffset(14, 14)
+	knob.AnchorPoint = Vector2.new(0.5, 0.5)
+	knob.BackgroundColor3 = C.text
+	knob.BorderSizePixel = 0
+	knob.Parent = track
+	corner(knob, 7)
+
+	local function visual(a)
+		a = math.clamp(a, 0, 1)
+		fill.Size = UDim2.new(a, 0, 1, 0)
+		knob.Position = UDim2.new(a, 0, 0.5, 0)
+		local v = math.floor(min + (max - min) * a + 0.5)
+		valueLabel.Text = tostring(v)
+		return v
+	end
+	visual((initial - min) / (max - min))
+
+	local function fromInput(input)
+		local a = (input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X
+		callback(visual(a))
+	end
+
+	local hit = Instance.new("TextButton") -- larger hit area around the track
+	hit.Size = UDim2.new(1, 20, 0, 24)
+	hit.AnchorPoint = Vector2.new(0.5, 0.5)
+	hit.Position = UDim2.fromScale(0.5, 0.5)
+	hit.BackgroundTransparency = 1
+	hit.Text = ""
+	hit.Parent = track
+	hit.InputBegan:Connect(function(input)
+		if isPointerDown(input) then
+			fromInput(input)
+			activeDrag = fromInput
+		end
+	end)
+end
+
+local function addButton(page, text, callback)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.new(1, 0, 0, 36)
+	b.BackgroundColor3 = C.row
+	b.Text = text
+	b.TextColor3 = C.text
+	b.Font = Enum.Font.GothamMedium
+	b.TextSize = 14
+	b.AutoButtonColor = false
+	b.LayoutOrder = nextOrder(page)
+	b.Parent = page
+	corner(b, 6)
+	b.MouseEnter:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = C.rowHover }):Play()
+	end)
+	b.MouseLeave:Connect(function()
+		TweenService:Create(b, TweenInfo.new(0.1), { BackgroundColor3 = C.row }):Play()
+	end)
+	b.MouseButton1Click:Connect(callback)
+	return b
+end
+
+local function addKeybind(page, text, bindName)
+	local row = makeRow(page, text)
+
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(110, 24)
+	btn.AnchorPoint = Vector2.new(1, 0.5)
+	btn.Position = UDim2.new(1, -10, 0.5, 0)
+	btn.BackgroundColor3 = C.off
+	btn.Text = binds[bindName].Name
+	btn.TextColor3 = C.text
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 13
+	btn.AutoButtonColor = false
+	btn.Parent = row
+	corner(btn, 5)
+
+	local function restore()
+		btn.Text = binds[bindName].Name
+		btn.BackgroundColor3 = C.off
+	end
+
+	local function flash(msg)
+		btn.Text = msg
+		task.delay(1, function()
+			if btn.Parent and listening == nil then restore() end
+		end)
+	end
+
+	btn.MouseButton1Click:Connect(function()
+		if cancelListening then cancelListening() end
+		btn.Text = "Press a key..."
+		btn.BackgroundColor3 = C.accent
+		cancelListening = restore
+
+		listening = function(kc)
+			listening = nil
+			cancelListening = nil
+			btn.BackgroundColor3 = C.off
+
+			if kc == Enum.KeyCode.Escape then
+				restore()
+				return
+			end
+			if kc == Enum.KeyCode.Unknown then
+				restore()
+				return
+			end
+			if RESERVED[kc] then
+				flash("Reserved")
+				return
+			end
+			for name, existing in pairs(binds) do
+				if name ~= bindName and existing == kc then
+					flash("In use")
+					return
+				end
+			end
+			binds[bindName] = kc
+			btn.Text = kc.Name
+		end
+	end)
+end
+
+-- ===== Create tabs =====
+local homePage = newTab("Home", 1)
+local flightPage = newTab("Flight", 2)
+local playerPage = newTab("Player", 3)
+local visualsPage = newTab("Visuals", 4)
+local keybindPage = newTab("Keybinds", 5)
+local miscPage = newTab("Misc", 6)
+
+-- ===== Flight logic =====
+local flyToggle -- assigned after the Flight page is built
+
+local function syncFlyUI()
+	if flyToggle then flyToggle.set(flying, true) end
+end
+
+local function stopFlying()
+	flying = false
+	currentVelocity = Vector3.zero
+
+	if renderConn then
+		renderConn:Disconnect()
+		renderConn = nil
+	end
+	for _, obj in ipairs({ linearVelocity, alignOrientation, attachment }) do
+		if obj then obj:Destroy() end
+	end
+	attachment, linearVelocity, alignOrientation = nil, nil, nil
+
+	local _, hum = getParts()
+	if hum then
+		hum.PlatformStand = false
+		hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+	syncFlyUI()
+end
+
+local function startFlying()
+	local hrp, hum = getParts()
+	if not hrp then
+		syncFlyUI()
+		return false
+	end
+	flying = true
+	hum.PlatformStand = true
+	hum:ChangeState(Enum.HumanoidStateType.Physics) -- stops the humanoid's own landing / floor logic
+
+	attachment = Instance.new("Attachment")
+	attachment.Name = "HiddenHubAttachment"
+	attachment.Parent = hrp
+
+	linearVelocity = Instance.new("LinearVelocity")
+	linearVelocity.Attachment0 = attachment
+	linearVelocity.RelativeTo = Enum.ActuatorRelativeTo.World
+	linearVelocity.MaxForce = math.huge
+	linearVelocity.VectorVelocity = Vector3.zero
+	linearVelocity.Parent = hrp
+
+	alignOrientation = Instance.new("AlignOrientation")
+	alignOrientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+	alignOrientation.Attachment0 = attachment
+	alignOrientation.RigidityEnabled = true
+	alignOrientation.Parent = hrp
+
+	renderConn = RunService.RenderStepped:Connect(function(dt)
+		local rootPart, humanoid = getParts()
+		if not rootPart then
+			stopFlying()
+			return
+		end
+
+		-- the humanoid's own state machine can pull it back to Running/Landed
+		if humanoid:GetState() ~= Enum.HumanoidStateType.Physics then
+			humanoid.PlatformStand = true
+			humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+		end
+
+		local look = camera.CFrame.LookVector
+		local right = camera.CFrame.RightVector
+		local dir = Vector3.zero
+
+		if not UserInputService:GetFocusedTextBox() then
+			if UserInputService:IsKeyDown(Enum.KeyCode.W) then dir += look end
+			if UserInputService:IsKeyDown(Enum.KeyCode.S) then dir -= look end
+			if UserInputService:IsKeyDown(Enum.KeyCode.D) then dir += right end
+			if UserInputService:IsKeyDown(Enum.KeyCode.A) then dir -= right end
+			if UserInputService:IsKeyDown(Enum.KeyCode.Space) then dir += Vector3.yAxis end
+			if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then dir -= Vector3.yAxis end
+		end
+
+		-- thumbstick / touch movement
+		if dir.Magnitude == 0 and humanoid.MoveDirection.Magnitude > 0 then
+			dir += humanoid.MoveDirection
+		end
+		if upHeld then dir += Vector3.yAxis end
+		if downHeld then dir -= Vector3.yAxis end
+
+		local target = dir.Magnitude > 0 and dir.Unit * settings.speed or Vector3.zero
+		if settings.smooth then
+			currentVelocity = currentVelocity:Lerp(target, math.clamp(dt * 8, 0, 1))
+		else
+			currentVelocity = target
+		end
+		linearVelocity.VectorVelocity = currentVelocity
+
+		if settings.faceCamera then
+			local flat = Vector3.new(look.X, 0, look.Z)
+			if flat.Magnitude > 0.01 then
+				alignOrientation.Enabled = true
+				alignOrientation.CFrame = CFrame.lookAt(Vector3.zero, flat)
+			end
+		else
+			alignOrientation.Enabled = false
+		end
+	end)
+
+	syncFlyUI()
+	return true
+end
+
+-- ===== Unlock mouse logic =====
+local mouseToggle
+local modalButton = Instance.new("TextButton") -- a Modal button frees the cursor in first person / shift lock
+modalButton.Size = UDim2.fromOffset(0, 0)
+modalButton.BackgroundTransparency = 1
+modalButton.Text = ""
+modalButton.Modal = false
+modalButton.Parent = gui
+
+-- Custom cursor: drawn by us, so it is always visible even when the game or
+-- camera script hides the system cursor (first person, shift lock, etc.)
+local cursorGui = Instance.new("ScreenGui")
+cursorGui.Name = "HiddenHubCursor"
+cursorGui.ResetOnSpawn = false
+cursorGui.IgnoreGuiInset = true
+cursorGui.DisplayOrder = 2147483647
+cursorGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+cursorGui.Parent = player:WaitForChild("PlayerGui")
+
+local cursor = Instance.new("Frame")
+cursor.Name = "Cursor"
+cursor.Size = UDim2.fromOffset(12, 12)
+cursor.AnchorPoint = Vector2.new(0.5, 0.5)
+cursor.BackgroundColor3 = C.accent
+cursor.BorderSizePixel = 0
+cursor.Visible = false
+cursor.Active = false
+cursor.Parent = cursorGui
+corner(cursor, 6)
+
+local cursorStroke = Instance.new("UIStroke")
+cursorStroke.Color = Color3.new(1, 1, 1)
+cursorStroke.Thickness = 2
+cursorStroke.Parent = cursor
+
+local previousIconEnabled = true
+
+local function setMouseUnlocked(v)
+	if v == mouseUnlocked then
+		if mouseToggle then mouseToggle.set(v, true) end
+		return
+	end
+	mouseUnlocked = v
+	modalButton.Modal = v
+
+	if v then
+		previousIconEnabled = UserInputService.MouseIconEnabled
+		RunService:BindToRenderStep("HiddenHubMouse", Enum.RenderPriority.Last.Value, function()
+			UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+			-- hide the system cursor (it may be hidden/duplicated by the camera) and use ours
+			UserInputService.MouseIconEnabled = false
+			local pos = UserInputService:GetMouseLocation()
+			cursor.Position = UDim2.fromOffset(pos.X, pos.Y)
+			cursor.Visible = UserInputService.MouseEnabled
+		end)
+	else
+		pcall(function()
+			RunService:UnbindFromRenderStep("HiddenHubMouse")
+		end)
+		cursor.Visible = false
+		UserInputService.MouseIconEnabled = previousIconEnabled
+	end
+	if mouseToggle then mouseToggle.set(v, true) end
+end
+
+-- ===== Walk speed / jump power logic =====
+local walkEnabled, jumpEnabled = false, false
+local walkValue, jumpValue = 50, 100
+local originals = { walk = 16, jump = 50, jumpHeight = 7.2, useJumpPower = true }
+local humConns = {}
+local fixesThisFrame = 0
+
+local function jumpHeightFor(power)
+	return (power * power) / (2 * workspace.Gravity)
+end
+
+-- forces our values onto the humanoid (set both jump properties so it works
+-- whether the game uses JumpPower or JumpHeight)
+local function applyMovement(hum)
+	if walkEnabled and hum.WalkSpeed ~= walkValue then
+		hum.WalkSpeed = walkValue
+	end
+	if jumpEnabled then
+		if not hum.UseJumpPower then hum.UseJumpPower = true end
+		if hum.JumpPower ~= jumpValue then hum.JumpPower = jumpValue end
+		local jh = jumpHeightFor(jumpValue)
+		if math.abs(hum.JumpHeight - jh) > 0.01 then hum.JumpHeight = jh end
+	end
+end
+
+-- if the game changes the values back, change them again immediately
+local function hookHumanoid(hum)
+	for _, c in ipairs(humConns) do c:Disconnect() end
+	table.clear(humConns)
+	if not hum then return end
+
+	local function onChanged()
+		if (walkEnabled or jumpEnabled) and fixesThisFrame < 20 then
+			fixesThisFrame += 1
+			applyMovement(hum)
+		end
+	end
+	for _, prop in ipairs({ "WalkSpeed", "JumpPower", "JumpHeight", "UseJumpPower" }) do
+		table.insert(humConns, hum:GetPropertyChangedSignal(prop):Connect(onChanged))
+	end
+end
+
+local function hookCharacter(char)
+	task.spawn(function()
+		local hum = char:WaitForChild("Humanoid", 10)
+		if hum and player.Character == char then
+			hookHumanoid(hum)
+		end
+	end)
+end
+
+if player.Character then hookCharacter(player.Character) end
+table.insert(connections, player.CharacterAdded:Connect(hookCharacter))
+
+local function setWalkEnabled(v)
+	local _, hum = getParts()
+	if v then
+		if hum and not walkEnabled then originals.walk = hum.WalkSpeed end
+		walkEnabled = true
+		if hum then applyMovement(hum) end
+	else
+		if hum and walkEnabled then hum.WalkSpeed = originals.walk end
+		walkEnabled = false
+	end
+end
+
+local function setJumpEnabled(v)
+	local _, hum = getParts()
+	if v then
+		if hum and not jumpEnabled then
+			originals.jump = hum.JumpPower
+			originals.jumpHeight = hum.JumpHeight
+			originals.useJumpPower = hum.UseJumpPower
+		end
+		jumpEnabled = true
+		if hum then applyMovement(hum) end
+	else
+		jumpEnabled = false
+		if hum then
+			hum.UseJumpPower = originals.useJumpPower
+			hum.JumpPower = originals.jump
+			hum.JumpHeight = originals.jumpHeight
+		end
+	end
+end
+
+-- Stepped runs right before physics, Heartbeat right after: cover both
+local function movementStep()
+	fixesThisFrame = 0
+	if not (walkEnabled or jumpEnabled) then return end
+	local _, hum = getParts()
+	if hum then applyMovement(hum) end
+end
+table.insert(connections, RunService.Stepped:Connect(movementStep))
+table.insert(connections, RunService.Heartbeat:Connect(movementStep))
+
+-- ===== Highlight other players =====
+local highlights = {}   -- [Player] = Highlight
+local playerConns = {}  -- [Player] = CharacterAdded connection
+local playerAddedConn, playerRemovingConn
+
+local function removeHighlight(plr)
+	if highlights[plr] then
+		highlights[plr]:Destroy()
+		highlights[plr] = nil
+	end
+end
+
+local function applyHighlight(plr)
+	if plr == player then return end
+	removeHighlight(plr)
+	local char = plr.Character
+	if not char then return end
+
+	local h = Instance.new("Highlight")
+	h.Name = "HiddenHubHighlight"
+	h.Adornee = char
+	h.FillColor = C.accent
+	h.FillTransparency = 0.6
+	h.OutlineColor = Color3.new(1, 1, 1)
+	h.OutlineTransparency = 0
+	h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop -- visible through walls
+	h.Parent = char
+	highlights[plr] = h
+end
+
+local function trackPlayer(plr)
+	if plr == player then return end
+	applyHighlight(plr)
+	if playerConns[plr] then playerConns[plr]:Disconnect() end
+	playerConns[plr] = plr.CharacterAdded:Connect(function()
+		applyHighlight(plr)
+	end)
+end
+
+local function setHighlightEnabled(v)
+	if v then
+		for _, plr in ipairs(Players:GetPlayers()) do
+			trackPlayer(plr)
+		end
+		playerAddedConn = Players.PlayerAdded:Connect(trackPlayer)
+		playerRemovingConn = Players.PlayerRemoving:Connect(function(plr)
+			removeHighlight(plr)
+			if playerConns[plr] then
+				playerConns[plr]:Disconnect()
+				playerConns[plr] = nil
+			end
+		end)
+	else
+		if playerAddedConn then playerAddedConn:Disconnect() playerAddedConn = nil end
+		if playerRemovingConn then playerRemovingConn:Disconnect() playerRemovingConn = nil end
+		for plr, conn in pairs(playerConns) do
+			conn:Disconnect()
+			playerConns[plr] = nil
+		end
+		for plr in pairs(highlights) do
+			removeHighlight(plr)
+		end
+	end
+end
+
+-- ===== Home page =====
+addSection(homePage, "Welcome")
+addInfo(homePage, "Hidden Hub v" .. VERSION)
+addInfo(homePage, "Pick a tab on the left to get started.")
+addSection(homePage, "Quick Info")
+addInfo(homePage, "Flight: W/A/S/D move, Space up, Shift down.")
+addInfo(homePage, "Change any hub key in the Keybinds tab.")
+addInfo(homePage, "Press Escape while rebinding to cancel.")
+
+-- ===== Flight page =====
+addSection(flightPage, "Flight")
+flyToggle = addToggle(flightPage, "Enable Flight", false, function(v)
+	if v then
+		if not startFlying() then
+			flyToggle.set(false, true)
+		end
+	else
+		stopFlying()
+	end
+end)
+addSlider(flightPage, "Fly Speed", MIN_SPEED, MAX_SPEED, settings.speed, function(v)
+	settings.speed = v
+end)
+
+addSection(flightPage, "Options")
+addToggle(flightPage, "Smooth Movement", settings.smooth, function(v) settings.smooth = v end)
+addToggle(flightPage, "Face Camera", settings.faceCamera, function(v) settings.faceCamera = v end)
+
+addSection(flightPage, "Touch Controls")
+do
+	local holdRow = Instance.new("Frame")
+	holdRow.Size = UDim2.new(1, 0, 0, 36)
+	holdRow.BackgroundTransparency = 1
+	holdRow.LayoutOrder = nextOrder(flightPage)
+	holdRow.Parent = flightPage
+
+	local function hold(text, x, setter)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0.5, -3, 1, 0)
+		b.Position = UDim2.new(x, x == 0 and 0 or 3, 0, 0)
+		b.BackgroundColor3 = C.row
+		b.Text = text
+		b.TextColor3 = C.text
+		b.Font = Enum.Font.GothamBold
+		b.TextSize = 14
+		b.AutoButtonColor = false
+		b.Parent = holdRow
+		corner(b, 6)
+		b.InputBegan:Connect(function(input)
+			if isPointerDown(input) then
+				setter(true)
+				b.BackgroundColor3 = C.accent
+			end
+		end)
+		b.InputEnded:Connect(function(input)
+			if isPointerDown(input) then
+				setter(false)
+				b.BackgroundColor3 = C.row
+			end
+		end)
+	end
+	hold("UP (hold)", 0, function(v) upHeld = v end)
+	hold("DOWN (hold)", 0.5, function(v) downHeld = v end)
+end
+
+-- ===== Player page =====
+addSection(playerPage, "Movement")
+addToggle(playerPage, "Custom Walk Speed", false, setWalkEnabled)
+addSlider(playerPage, "Walk Speed", 16, 300, walkValue, function(v)
+	walkValue = v
+end)
+
+addSection(playerPage, "Jumping")
+addToggle(playerPage, "Custom Jump Power", false, setJumpEnabled)
+addSlider(playerPage, "Jump Power", 50, 300, jumpValue, function(v)
+	jumpValue = v
+end)
+addInfo(playerPage, "Turn a toggle off to restore the default value.")
+
+-- ===== Visuals page =====
+addSection(visualsPage, "Players")
+local highlightToggle = addToggle(visualsPage, "Highlight Players", false, setHighlightEnabled)
+addInfo(visualsPage, "Outlines other players, visible through walls.")
+addInfo(visualsPage, "Roblox shows at most 31 highlights at once.")
+
+-- ===== Keybinds page =====
+addSection(keybindPage, "Keybinds")
+addInfo(keybindPage, "Click a key, then press the new one.")
+addKeybind(keybindPage, "Toggle Hub", "gui")
+addKeybind(keybindPage, "Toggle Flight", "fly")
+addKeybind(keybindPage, "Unlock Mouse", "mouse")
+addInfo(keybindPage, "W/A/S/D/Space/Shift are reserved for flight.")
+
+-- ===== Misc page =====
+addSection(miscPage, "Mouse")
+mouseToggle = addToggle(miscPage, "Unlock Mouse", false, function(v)
+	setMouseUnlocked(v)
+end)
+
+addSection(miscPage, "Character")
+addButton(miscPage, "Reset Character", function()
+	local _, hum = getParts()
+	if hum then hum.Health = 0 end
+end)
+
+addSection(miscPage, "Hub")
+
+local function terminateHub()
+	-- undo everything the hub changed
+	if flying then stopFlying() end
+	if mouseUnlocked then setMouseUnlocked(false) end
+	setWalkEnabled(false)
+	setJumpEnabled(false)
+	hookHumanoid(nil)
+	setHighlightEnabled(false)
+	upHeld, downHeld = false, false
+	listening, cancelListening, activeDrag = nil, nil, nil
+
+	-- stop all global listeners
+	for _, conn in ipairs(connections) do
+		conn:Disconnect()
+	end
+	table.clear(connections)
+
+	-- remove the UI
+	cursorGui:Destroy()
+	gui:Destroy()
+end
+
+local terminateArmed = false
+local terminateBtn
+terminateBtn = addButton(miscPage, "Terminate Hub", function()
+	if not terminateArmed then
+		-- first click: ask for confirmation
+		terminateArmed = true
+		terminateBtn.Text = "Click again to confirm"
+		terminateBtn.BackgroundColor3 = C.accent
+		task.delay(3, function()
+			if terminateArmed and terminateBtn.Parent then
+				terminateArmed = false
+				terminateBtn.Text = "Terminate Hub"
+				terminateBtn.BackgroundColor3 = C.row
+			end
+		end)
+		return
+	end
+	terminateHub()
+end)
+terminateBtn.TextColor3 = Color3.fromRGB(255, 90, 95)
+addInfo(miscPage, "Fully closes the hub. Rejoin the game to open it again.")
+
+-- ===== Window behavior =====
+local dragging = false
+titleBar.InputBegan:Connect(function(input)
+	if isPointerDown(input) then
+		dragging = true
+		local startInput = input.Position
+		local startPos = main.Position
+		activeDrag = function(i)
+			local d = i.Position - startInput
+			main.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + d.X,
+				startPos.Y.Scale, startPos.Y.Offset + d.Y
+			)
+		end
+	end
+end)
+
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+	if activeDrag and isPointerMove(input) then
+		activeDrag(input)
+	end
+end))
+
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	if isPointerDown(input) then
+		activeDrag = nil
+		dragging = false
+	end
+end))
+
+closeBtn.MouseButton1Click:Connect(function()
+	main.Visible = false
+end)
+
+-- ===== Keybind handling =====
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	-- waiting for a new key for a rebind
+	if listening then
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			listening(input.KeyCode)
+		end
+		return
+	end
+
+	if gameProcessed then return end -- ignore while typing in chat
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+
+	local kc = input.KeyCode
+	if kc == binds.gui then
+		main.Visible = not main.Visible
+	elseif kc == binds.fly then
+		if flying then
+			stopFlying()
+		else
+			startFlying()
+		end
+	elseif kc == binds.mouse then
+		setMouseUnlocked(not mouseUnlocked)
+	end
+end))
+
+-- ===== Reset on respawn =====
+table.insert(connections, player.CharacterAdded:Connect(function()
+	stopFlying()
+end))
+
+selectTab("Home")
