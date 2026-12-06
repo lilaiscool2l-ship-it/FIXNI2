@@ -1279,87 +1279,181 @@ local function decompileAll()
 	end)
 end
 
+local SAVE_LOG = EXPORT_ROOT .. "/saveinstance_log.txt"
+
+local function executorName()
+	local idf = envFn("identifyexecutor") or envFn("getexecutorname")
+	if idf then
+		local ok, name, ver = pcall(idf)
+		if ok and name then return tostring(name) .. (ver and (" " .. tostring(ver)) or "") end
+	end
+	return "unknown executor"
+end
+
+local function writeSaveLog(lines)
+	local writer, makeFolder = envFn("writefile"), envFn("makefolder")
+	if not writer then return false end
+	pcall(function()
+		if makeFolder then ensureFolder(EXPORT_ROOT, envFn("isfolder"), makeFolder) end
+	end)
+	return (pcall(writer, SAVE_LOG, table.concat(lines, "\n")))
+end
+
+-- Many saveinstance implementations call the global `decompile` for every script,
+-- and one script that errors (like the CoreGui locale modules) aborts the whole
+-- save. While saving, swap in a version that skips Roblox's own scripts and turns
+-- any error into a comment. Returns a function that puts the original back.
+local function installSafeDecompile()
+	local okEnv, env = pcall(function() return getgenv and getgenv() end)
+	if not okEnv or type(env) ~= "table" then return function() end end
+	local original = env.decompile
+	if type(original) ~= "function" then return function() end end
+
+	local roots = {}
+	pcall(function()
+		roots[#roots + 1] = game:GetService("CoreGui")
+		roots[#roots + 1] = game:GetService("CorePackages")
+	end)
+
+	local function isCore(scr)
+		local ok, res = pcall(function()
+			if typeof(scr) ~= "Instance" then return false end
+			for _, root in ipairs(roots) do
+				if scr:IsDescendantOf(root) then return true end
+			end
+			return false
+		end)
+		return ok and res
+	end
+
+	local function safe(scr, ...)
+		if isCore(scr) then return "-- skipped (Roblox CoreGui script)" end
+		local ok, res = pcall(original, scr, ...)
+		if ok and type(res) == "string" and res ~= "" then return res end
+		return "-- decompile failed: " .. (ok and "empty result" or tostring(res))
+	end
+
+	env.decompile = safe
+	return function()
+		if env.decompile == safe then env.decompile = original end
+	end
+end
+
 local function runSaveInstance()
 	if exporting then return end
 	local native = envFn("saveinstance")
 	if not native and not useOnlineSave then
-		setStatus("No saveinstance found. Try 'Use Online SaveInstance'.")
+		setStatus("No saveinstance in " .. executorName() .. ". Try 'Use Online SaveInstance'.")
 		return
 	end
 
 	exporting, exportAbort = true, false
 	task.spawn(function()
 		local fileName = placeName() .. "_" .. os.date("%Y%m%d_%H%M%S")
-
-		-- never touch Roblox's own CoreGui / CorePackages scripts
-		local ignore = {}
-		pcall(function()
-			ignore[#ignore + 1] = game:GetService("CoreGui")
-			ignore[#ignore + 1] = game:GetService("CorePackages")
-		end)
-
-		-- tried in order; if saving with scripts errors, fall back to no scripts
-		-- (unknown option names are ignored by most implementations)
-		local sets = {}
-		if saveScripts then
-			sets[#sets + 1] = {
-				note = "",
-				opts = {
-					FileName = fileName,
-					noscripts = false,
-					Decompile = true,
-					DecompileTimeout = DECOMPILE_TIMEOUT,
-					DecompileIgnore = ignore,
-					IgnoreList = ignore,
-				},
-			}
-		end
-		sets[#sets + 1] = {
-			note = " (without scripts)",
-			opts = { FileName = fileName, noscripts = true, Decompile = false, IgnoreList = ignore },
+		local log = {
+			"Hidden Hub save log " .. os.date("%Y-%m-%d %H:%M:%S"),
+			"Executor: " .. executorName(),
+			"Place: " .. game.PlaceId,
+			"Include scripts: " .. tostring(saveScripts) .. ", online: " .. tostring(useOnlineSave),
+			"",
 		}
-		sets[#sets + 1] = {
-			note = " (without scripts)",
-			opts = { FileName = fileName, noscripts = true },
-		}
+		local firstErr, ran, note = nil, false, ""
+		local restoreDecompile = function() end
 
-		local fns, firstErr = {}, nil
-		if useOnlineSave then
-			setStatus("Downloading SaveInstance...")
-			local ok, lib = pcall(function()
-				local src = game:HttpGet(ONLINE_SAVE_URL, true)
-				return loadstring(src, "saveinstance")()
+		local function run()
+			-- never touch Roblox's own CoreGui / CorePackages scripts
+			local ignore = {}
+			pcall(function()
+				ignore[#ignore + 1] = game:GetService("CoreGui")
+				ignore[#ignore + 1] = game:GetService("CorePackages")
 			end)
-			if ok and type(lib) == "function" then
-				fns[#fns + 1] = lib
-			else
-				firstErr = "online load failed: " .. tostring(lib)
-			end
-		end
-		if native then fns[#fns + 1] = native end
 
-		local ran, note = false, ""
-		for _, fn in ipairs(fns) do
-			for _, set in ipairs(sets) do
-				setStatus("Saving place... this can take a few minutes.")
-				local ok, err = pcall(fn, set.opts)
+			-- tried in order; scripts are dropped only if saving with them keeps failing
+			-- (unknown option names are ignored by most implementations)
+			local sets = {}
+			if saveScripts then
+				sets[#sets + 1] = {
+					label = "with scripts",
+					note = "",
+					opts = {
+						FileName = fileName,
+						noscripts = false,
+						Decompile = true,
+						DecompileTimeout = DECOMPILE_TIMEOUT,
+						DecompileIgnore = ignore,
+						IgnoreList = ignore,
+					},
+				}
+				sets[#sets + 1] = {
+					label = "executor defaults",
+					note = "",
+					opts = { FileName = fileName },
+				}
+			end
+			sets[#sets + 1] = {
+				label = "no scripts",
+				note = " (without scripts)",
+				opts = { FileName = fileName, noscripts = true, Decompile = false, IgnoreList = ignore },
+			}
+			sets[#sets + 1] = {
+				label = "no scripts, minimal",
+				note = " (without scripts)",
+				opts = { FileName = fileName, noscripts = true },
+			}
+
+			local fns = {}
+			if useOnlineSave then
+				setStatus("Downloading SaveInstance...")
+				local ok, lib = pcall(function()
+					local src = game:HttpGet(ONLINE_SAVE_URL, true)
+					return loadstring(src, "saveinstance")()
+				end)
+				if ok and type(lib) == "function" then
+					fns[#fns + 1] = { name = "online", fn = lib }
+				else
+					firstErr = "online load failed: " .. tostring(lib)
+					log[#log + 1] = "[online] " .. firstErr
+				end
+			end
+			if native then fns[#fns + 1] = { name = "native", fn = native } end
+
+			if saveScripts then restoreDecompile = installSafeDecompile() end
+
+			for _, entry in ipairs(fns) do
+				for _, set in ipairs(sets) do
+					setStatus(("Saving (%s, %s)... this can take a few minutes."):format(entry.name, set.label))
+					local ok, err = pcall(entry.fn, set.opts)
+					log[#log + 1] = ("[%s / %s] %s"):format(entry.name, set.label, ok and "OK" or tostring(err))
+					if ok then
+						ran, note = true, set.note
+						break
+					end
+					firstErr = firstErr or tostring(err)
+				end
+				if ran then break end
+
+				-- last resort: older executors take no options
+				local ok, err = pcall(entry.fn)
+				log[#log + 1] = ("[%s / no options] %s"):format(entry.name, ok and "OK" or tostring(err))
 				if ok then
-					ran, note = true, set.note
+					ran, note = true, " (no options)"
 					break
 				end
 				firstErr = firstErr or tostring(err)
 			end
-			if ran then break end
-
-			local ok, err = pcall(fn) -- last resort: older executors take no options
-			if ok then
-				ran, note = true, " (no options)"
-				break
-			end
-			firstErr = firstErr or tostring(err)
 		end
 
+		local okRun, runErr = pcall(run)
+		restoreDecompile()
 		exporting = false
+		if not okRun then
+			firstErr = firstErr or tostring(runErr)
+			log[#log + 1] = "[internal] " .. tostring(runErr)
+		end
+
+		local logged = writeSaveLog(log)
+		local logNote = logged and ("\nLog: workspace/" .. SAVE_LOG) or ""
+
 		if ran then
 			local found
 			local isFile = envFn("isfile")
@@ -1373,9 +1467,9 @@ local function runSaveInstance()
 				end
 			end
 			local where = found and ("workspace/" .. found) or ("your workspace folder: " .. fileName)
-			setStatus("Saved" .. note .. " -> " .. where)
+			setStatus("Saved" .. note .. " -> " .. where .. logNote)
 		else
-			setStatus("Save failed: " .. tostring(firstErr):sub(1, 150))
+			setStatus("Save failed: " .. tostring(firstErr):sub(1, 90) .. logNote)
 		end
 	end)
 end
