@@ -748,6 +748,51 @@ end
 table.insert(connections, RunService.Stepped:Connect(movementStep))
 table.insert(connections, RunService.Heartbeat:Connect(movementStep))
 
+-- ===== God mode =====
+local godEnabled = false
+local godToggle -- assigned when the Player page is built
+local godConns = {}
+
+local function currentHumanoid()
+	local char = player.Character
+	return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function setGodEnabled(v)
+	for _, c in ipairs(godConns) do c:Disconnect() end
+	table.clear(godConns)
+
+	local hum = currentHumanoid()
+	godEnabled = v
+
+	if v then
+		if not hum or hum.Health <= 0 then
+			godEnabled = false
+			if godToggle then godToggle.set(false, true) end
+			return
+		end
+		hum:SetStateEnabled(Enum.HumanoidStateType.Dead, false) -- can't enter the Dead state
+		hum.Health = hum.MaxHealth
+		table.insert(godConns, hum.HealthChanged:Connect(function(health)
+			if godEnabled and health < hum.MaxHealth then
+				hum.Health = hum.MaxHealth
+			end
+		end))
+	elseif hum then
+		hum:SetStateEnabled(Enum.HumanoidStateType.Dead, true)
+	end
+end
+
+-- god mode doesn't carry over: after a reset you toggle it on again
+table.insert(connections, player.CharacterAdded:Connect(function()
+	if godEnabled then
+		for _, c in ipairs(godConns) do c:Disconnect() end
+		table.clear(godConns)
+		godEnabled = false
+		if godToggle then godToggle.set(false, true) end
+	end
+end))
+
 -- ===== Highlight other players =====
 local highlights = {}   -- [Player] = Highlight
 local playerConns = {}  -- [Player] = CharacterAdded connection
@@ -892,6 +937,10 @@ addSlider(playerPage, "Jump Power", 50, 300, jumpValue, function(v)
 end)
 addInfo(playerPage, "Turn a toggle off to restore the default value.")
 
+addSection(playerPage, "Survival")
+godToggle = addToggle(playerPage, "God Mode", false, setGodEnabled)
+addInfo(playerPage, "Turns off after a reset. Toggle it on again.")
+
 -- ===== Visuals page =====
 addSection(visualsPage, "Players")
 local highlightToggle = addToggle(visualsPage, "Highlight Players", false, setHighlightEnabled)
@@ -927,6 +976,7 @@ local function terminateHub()
 	setWalkEnabled(false)
 	setJumpEnabled(false)
 	hookHumanoid(nil)
+	setGodEnabled(false)
 	setHighlightEnabled(false)
 	upHeld, downHeld = false, false
 	listening, cancelListening, activeDrag = nil, nil, nil
