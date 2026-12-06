@@ -1290,25 +1290,40 @@ local function runSaveInstance()
 	exporting, exportAbort = true, false
 	task.spawn(function()
 		local fileName = placeName() .. "_" .. os.date("%Y%m%d_%H%M%S")
-		-- unknown option names are ignored by most implementations
-		local options = {
-			FileName = fileName,
-			noscripts = not saveScripts,
-			Decompile = saveScripts,
+
+		-- never touch Roblox's own CoreGui / CorePackages scripts
+		local ignore = {}
+		pcall(function()
+			ignore[#ignore + 1] = game:GetService("CoreGui")
+			ignore[#ignore + 1] = game:GetService("CorePackages")
+		end)
+
+		-- tried in order; if saving with scripts errors, fall back to no scripts
+		-- (unknown option names are ignored by most implementations)
+		local sets = {}
+		if saveScripts then
+			sets[#sets + 1] = {
+				note = "",
+				opts = {
+					FileName = fileName,
+					noscripts = false,
+					Decompile = true,
+					DecompileTimeout = DECOMPILE_TIMEOUT,
+					DecompileIgnore = ignore,
+					IgnoreList = ignore,
+				},
+			}
+		end
+		sets[#sets + 1] = {
+			note = " (without scripts)",
+			opts = { FileName = fileName, noscripts = true, Decompile = false, IgnoreList = ignore },
+		}
+		sets[#sets + 1] = {
+			note = " (without scripts)",
+			opts = { FileName = fileName, noscripts = true },
 		}
 
-		local ran, lastErr = false, "unknown error"
-		local function attempt(fn, opts)
-			setStatus("Saving place... this can take a few minutes.")
-			local ok, err = pcall(fn, opts)
-			if ok then
-				ran = true
-			else
-				lastErr = tostring(err)
-			end
-			return ok
-		end
-
+		local fns, firstErr = {}, nil
 		if useOnlineSave then
 			setStatus("Downloading SaveInstance...")
 			local ok, lib = pcall(function()
@@ -1316,18 +1331,32 @@ local function runSaveInstance()
 				return loadstring(src, "saveinstance")()
 			end)
 			if ok and type(lib) == "function" then
-				attempt(lib, options)
+				fns[#fns + 1] = lib
 			else
-				lastErr = "online load failed: " .. tostring(lib)
+				firstErr = "online load failed: " .. tostring(lib)
 			end
 		end
+		if native then fns[#fns + 1] = native end
 
-		if not ran and native then
-			if not attempt(native, options) then
-				if not attempt(native, { FileName = fileName }) then
-					attempt(native) -- older executors take no options
+		local ran, note = false, ""
+		for _, fn in ipairs(fns) do
+			for _, set in ipairs(sets) do
+				setStatus("Saving place... this can take a few minutes.")
+				local ok, err = pcall(fn, set.opts)
+				if ok then
+					ran, note = true, set.note
+					break
 				end
+				firstErr = firstErr or tostring(err)
 			end
+			if ran then break end
+
+			local ok, err = pcall(fn) -- last resort: older executors take no options
+			if ok then
+				ran, note = true, " (no options)"
+				break
+			end
+			firstErr = firstErr or tostring(err)
 		end
 
 		exporting = false
@@ -1343,13 +1372,10 @@ local function runSaveInstance()
 					end
 				end
 			end
-			if found then
-				setStatus("Saved: workspace/" .. found)
-			else
-				setStatus("Finished with no error. Check your workspace folder for " .. fileName)
-			end
+			local where = found and ("workspace/" .. found) or ("your workspace folder: " .. fileName)
+			setStatus("Saved" .. note .. " -> " .. where)
 		else
-			setStatus("Save failed: " .. lastErr:sub(1, 90))
+			setStatus("Save failed: " .. tostring(firstErr):sub(1, 150))
 		end
 	end)
 end
@@ -1493,7 +1519,7 @@ addButton(miscPage, "Stop Export", function()
 	end
 end)
 statusLabel = addInfo(miscPage, "Needs an executor with saveinstance / decompile / writefile.")
-statusLabel.Size = UDim2.new(1, 0, 0, 34) -- room for two lines of status text
+statusLabel.Size = UDim2.new(1, 0, 0, 52) -- room for three lines of status text
 
 addSection(miscPage, "Hub")
 
