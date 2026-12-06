@@ -1034,6 +1034,197 @@ local function cycleTarget()
 	return targetPlayer and targetPlayer.Name or "Nearest"
 end
 
+-- ===== Save instance / decompiler (needs executor functions) =====
+-- Uses saveinstance, decompile, writefile and makefolder, which only exist in
+-- executor environments. In normal Studio / Roblox they are missing and the
+-- buttons just report "Unsupported". Files go to the executor's workspace folder.
+local EXPORT_ROOT = "HiddenHub"
+local DECOMPILE_TIMEOUT = 15 -- seconds per script
+local statusLabel
+local exporting, exportAbort = false, false
+
+local function setStatus(text)
+	if statusLabel and statusLabel.Parent then
+		statusLabel.Text = text
+	end
+end
+
+local function envFn(name)
+	local ok, v = pcall(function()
+		local env = (getgenv and getgenv()) or getfenv()
+		return env[name]
+	end)
+	if ok and type(v) == "function" then return v end
+end
+
+local function safeName(s)
+	s = tostring(s):gsub("[^%w_%-%.%s]", "_"):gsub("%s+", "_")
+	if s == "" then s = "_" end
+	return s:sub(1, 60)
+end
+
+local function placeName()
+	local name
+	pcall(function()
+		name = game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId).Name
+	end)
+	return safeName(name or ("Place_" .. game.PlaceId))
+end
+
+local function ensureFolder(path, isfolderFn, makefolderFn)
+	local built = ""
+	for seg in string.gmatch(path, "[^/]+") do
+		built = (built == "") and seg or (built .. "/" .. seg)
+		if isfolderFn then
+			if not isfolderFn(built) then makefolderFn(built) end
+		else
+			pcall(makefolderFn, built)
+		end
+	end
+end
+
+-- decompile can hang on some scripts, so run it in its own thread with a timeout
+local function decompileWithTimeout(decompiler, scr)
+	local result, done
+	task.spawn(function()
+		local ok, r = pcall(decompiler, scr)
+		result = ok and r or ("-- decompile failed: " .. tostring(r))
+		done = true
+	end)
+	local waited = 0
+	while not done and waited < DECOMPILE_TIMEOUT do
+		waited += task.wait(0.1)
+	end
+	if not done then return "-- decompile timed out" end
+	if type(result) ~= "string" or result == "" then
+		return "-- empty result (no bytecode / protected script)"
+	end
+	return result
+end
+
+local function collectScripts()
+	local coreGui = game:GetService("CoreGui")
+	local seen, list = {}, {}
+
+	local function consider(inst)
+		if seen[inst] then return end
+		local okClass = inst:IsA("LocalScript") or inst:IsA("ModuleScript")
+			or (inst:IsA("Script") and inst.RunContext == Enum.RunContext.Client)
+		if not okClass then return end
+		if inst:IsDescendantOf(coreGui) then return end -- skip Roblox's own scripts
+		seen[inst] = true
+		table.insert(list, inst)
+	end
+
+	for _, inst in ipairs(game:GetDescendants()) do
+		pcall(consider, inst)
+	end
+	local getscriptsFn = envFn("getscripts") -- also picks up scripts parented to nil
+	if getscriptsFn then
+		local ok, extra = pcall(getscriptsFn)
+		if ok and type(extra) == "table" then
+			for _, inst in ipairs(extra) do
+				pcall(consider, inst)
+			end
+		end
+	end
+	return list
+end
+
+local function decompileAll()
+	if exporting then return end
+	local decompiler = envFn("decompile")
+	local writer = envFn("writefile")
+	local makeFolder = envFn("makefolder")
+	if not (decompiler and writer and makeFolder) then
+		setStatus("Unsupported: needs decompile, writefile and makefolder.")
+		return
+	end
+	local isFolder = envFn("isfolder")
+
+	exporting, exportAbort = true, false
+	task.spawn(function()
+		local scripts = collectScripts()
+		local baseDir = EXPORT_ROOT .. "/Decompiled/" .. placeName() .. "_" .. os.date("%Y%m%d_%H%M%S")
+		local used = {}
+		local saved, failed = 0, 0
+
+		pcall(ensureFolder, baseDir, isFolder, makeFolder)
+
+		for i, scr in ipairs(scripts) do
+			if exportAbort then break end
+			setStatus(("Decompiling %d / %d: %s"):format(i, #scripts, scr.Name))
+
+			-- build a folder path from the script's ancestors
+			local parts, cur, reachedGame = {}, scr, false
+			while cur do
+				if cur == game then
+					reachedGame = true
+					break
+				end
+				table.insert(parts, 1, safeName(cur.Name))
+				cur = cur.Parent
+			end
+			if not reachedGame then table.insert(parts, 1, "_nil") end
+
+			local key = table.concat(parts, "/"):lower()
+			used[key] = (used[key] or 0) + 1
+			if used[key] > 1 then
+				parts[#parts] = parts[#parts] .. "_" .. used[key]
+			end
+
+			local fileName = table.remove(parts) .. ".lua"
+			local folder = baseDir
+			if #parts > 0 then folder = folder .. "/" .. table.concat(parts, "/") end
+
+			local source = decompileWithTimeout(decompiler, scr)
+			local header = ("-- %s (%s)\n\n"):format(scr:GetFullName(), scr.ClassName)
+
+			local ok = pcall(function()
+				ensureFolder(folder, isFolder, makeFolder)
+				writer(folder .. "/" .. fileName, header .. source)
+			end)
+			if ok then saved += 1 else failed += 1 end
+
+			if i % 5 == 0 then task.wait() end
+		end
+
+		exporting = false
+		if exportAbort then
+			setStatus("Stopped. " .. saved .. " saved.")
+		else
+			setStatus(("Done: %d saved, %d failed -> workspace/%s"):format(saved, failed, baseDir))
+		end
+	end)
+end
+
+local function runSaveInstance()
+	if exporting then return end
+	local save = envFn("saveinstance")
+	if not save then
+		setStatus("Unsupported: your executor has no saveinstance.")
+		return
+	end
+
+	exporting, exportAbort = true, false
+	task.spawn(function()
+		setStatus("Saving place... this can take a while.")
+		local fileName = placeName() .. "_" .. os.date("%Y%m%d_%H%M%S")
+
+		local ok, err = pcall(save, { FileName = fileName })
+		if not ok then
+			ok, err = pcall(save) -- older executors take no options
+		end
+
+		exporting = false
+		if ok then
+			setStatus("Saved. Check your executor's workspace folder for " .. fileName)
+		else
+			setStatus("Save failed: " .. tostring(err))
+		end
+	end)
+end
+
 -- ===== Home page =====
 addSection(homePage, "Welcome")
 addInfo(homePage, "Hidden Hub v" .. VERSION)
@@ -1159,6 +1350,12 @@ addButton(miscPage, "Reset Character", function()
 	if hum then hum.Health = 0 end
 end)
 
+addSection(miscPage, "Export")
+addButton(miscPage, "Save Instance (.rbxl)", runSaveInstance)
+addButton(miscPage, "Decompile Scripts to Files", decompileAll)
+statusLabel = addInfo(miscPage, "Needs an executor with saveinstance / decompile / writefile.")
+statusLabel.Size = UDim2.new(1, 0, 0, 34) -- room for two lines of status text
+
 addSection(miscPage, "Hub")
 
 local function terminateHub()
@@ -1173,6 +1370,7 @@ local function terminateHub()
 	setHeadTrack(false)
 	setBodyTrack(false)
 	setPlayerTrack(false)
+	exportAbort = true
 	upHeld, downHeld = false, false
 	listening, cancelListening, activeDrag = nil, nil, nil
 
